@@ -351,8 +351,10 @@ bool CWin32Window::SetMouseCaptured(bool captured)
     if (captured)
     {
         if (m_Focused)
+        {
             ClipToClientArea();
-        SetCursor(BlankCursor());
+            SetCursor(BlankCursor());
+        }
     }
     else
     {
@@ -445,16 +447,22 @@ LRESULT CWin32Window::WindowProc(UINT message, WPARAM wParam, LPARAM lParam)
         if (m_Captured)
         {
             if (m_Focused)
+            {
                 ClipToClientArea();
+                SetCursor(BlankCursor());
+            }
             else
+            {
                 ClipCursor(nullptr);
+            }
         }
         if (m_Dispatching)
             Events().OnFocusChanged(*this, m_Focused);
         return 0;
 
     case WM_SETCURSOR:
-        if (m_Captured && LOWORD(lParam) == HTCLIENT)
+        // Capture pauses while another window has focus, so the cursor shows over the client area.
+        if (m_Captured && m_Focused && LOWORD(lParam) == HTCLIENT)
         {
             SetCursor(BlankCursor());
             return TRUE;
