@@ -45,7 +45,26 @@ int main()
 }
 ```
 
-`samples/Basic` logs every event: `C` toggles mouse capture, `F11` fullscreen, `Escape` quits.
+`samples/Basic` logs every event: `C` toggles mouse capture, `F11` fullscreen, and `Escape`
+releases the mouse or quits.
+
+## Mouse capture
+
+`SetMouseCaptured(true)` hides the cursor, keeps it inside the window, and reports motion
+through `OnMouseDelta` with no limit at the window or screen edge, as first-person and orbit
+cameras need.
+
+Capture pauses while another window has focus: the cursor is free and shown, and no deltas
+arrive. It resumes when focus returns, and `IsMouseCaptured()` stays true throughout. An
+application that wants capture released instead calls `SetMouseCaptured(false)` from
+`OnFocusChanged(window, false)`, which every platform sends when the window loses focus.
+
+On Win32, devices that report positions instead of motion (tablets, VM pointers, and Remote
+Desktop) still produce deltas: the difference from the previous position. Under Remote Desktop
+the position is the remote client's own cursor, which Casement can't clip. It recenters that
+cursor whenever it leaves the middle half of the window. A large, fast move can still carry the
+cursor out of a windowed session, or onto another monitor, before the recenter arrives; then
+motion stops until the cursor returns. A full-screen session on one monitor keeps it in.
 
 ## Build
 
