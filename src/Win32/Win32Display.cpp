@@ -141,14 +141,19 @@ private:
     void OnKeyMessage(WPARAM wParam, LPARAM lParam);
     void OnButtonMessage(MouseButton button, bool pressed, WPARAM wParam);
     void OnRawInput(LPARAM lParam);
+    void OnAbsoluteMotion(const RAWMOUSE &mouse);
+    POINT WarpToClientCenter();
+    void ResetAbsoluteBaseline();
     void ClipToClientArea();
     void DestroyIcons();
+    HCURSOR BlankCursor();
 
     HINSTANCE m_hInstance;
     HWND m_hWnd = nullptr;
     HBRUSH m_hBackground = nullptr;
     HICON m_hIcon = nullptr;        // Set with SetIcon; null means the class icon
     HICON m_hSmallIcon = nullptr;
+    HCURSOR m_hBlankCursor = nullptr;
     DWORD m_Style;
     RECT m_WindowedRect = {};
     bool m_Fullscreen = false;
@@ -156,6 +161,15 @@ private:
     bool m_OwnsRawMouse = false;    // Casement registered raw mouse input, so it unregisters it
     bool m_Focused = false;
     bool m_Dispatching = false; // Events are held back during construction and destruction
+    bool m_RemoteSession = false;   // Sampled when capture starts and when focus returns
+    bool m_HasAbsolutePos = false;  // Baseline for absolute raw input (Remote Desktop, tablets, VMs)
+    int m_LastAbsoluteX = 0;
+    int m_LastAbsoluteY = 0;
+    int m_WarpJitter = 0;
+    bool m_WarpPending = false;     // Skipping positions sent before the last warp arrived
+    POINT m_WarpTarget = {};
+    int m_StaleSamples = 0;
+    static constexpr int c_MaxStaleSamples = 16;
     std::vector<BYTE> m_RawInput;
 };
 
@@ -198,8 +212,27 @@ CWin32Window::~CWin32Window()
     if (m_hWnd)
         DestroyWindow(m_hWnd);
     DestroyIcons();
+    if (m_hBlankCursor)
+        DestroyCursor(m_hBlankCursor);
     if (m_hBackground)
         DeleteObject(m_hBackground);
+}
+
+//------------------------------------------------------------------------------------------------
+// The cursor shown in the client area while captured. Hiding the cursor with SetCursor(nullptr)
+// makes SetCursorPos a no-op under Remote Desktop, so captured windows show a transparent cursor.
+HCURSOR CWin32Window::BlankCursor()
+{
+    if (m_hBlankCursor == nullptr)
+    {
+        int width = GetSystemMetrics(SM_CXCURSOR);
+        int height = GetSystemMetrics(SM_CYCURSOR);
+        size_t planeSize = static_cast<size_t>((width + 15) / 16 * 2) * static_cast<size_t>(height);
+        std::vector<BYTE> andPlane(planeSize, 0xFF);
+        std::vector<BYTE> xorPlane(planeSize, 0x00);
+        m_hBlankCursor = CreateCursor(m_hInstance, 0, 0, width, height, andPlane.data(), xorPlane.data());
+    }
+    return m_hBlankCursor;
 }
 
 //------------------------------------------------------------------------------------------------
@@ -313,12 +346,13 @@ bool CWin32Window::SetMouseCaptured(bool captured)
     }
 
     m_Captured = captured;
+    ResetAbsoluteBaseline();
 
     if (captured)
     {
         if (m_Focused)
             ClipToClientArea();
-        SetCursor(nullptr);
+        SetCursor(BlankCursor());
     }
     else
     {
@@ -407,6 +441,7 @@ LRESULT CWin32Window::WindowProc(UINT message, WPARAM wParam, LPARAM lParam)
     case WM_SETFOCUS:
     case WM_KILLFOCUS:
         m_Focused = (message == WM_SETFOCUS);
+        ResetAbsoluteBaseline();
         if (m_Captured)
         {
             if (m_Focused)
@@ -421,7 +456,7 @@ LRESULT CWin32Window::WindowProc(UINT message, WPARAM wParam, LPARAM lParam)
     case WM_SETCURSOR:
         if (m_Captured && LOWORD(lParam) == HTCLIENT)
         {
-            SetCursor(nullptr);
+            SetCursor(BlankCursor());
             return TRUE;
         }
         break;
@@ -543,10 +578,116 @@ void CWin32Window::OnRawInput(LPARAM lParam)
         return;
 
     auto pInput = reinterpret_cast<const RAWINPUT *>(m_RawInput.data());
-    if (pInput->header.dwType != RIM_TYPEMOUSE || (pInput->data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE))
+    if (pInput->header.dwType != RIM_TYPEMOUSE)
         return;
 
-    Events().OnMouseDelta(*this, pInput->data.mouse.lLastX, pInput->data.mouse.lLastY);
+    const RAWMOUSE &mouse = pInput->data.mouse;
+    if (mouse.usFlags & MOUSE_MOVE_ABSOLUTE)
+        OnAbsoluteMotion(mouse);
+    else
+        Events().OnMouseDelta(*this, mouse.lLastX, mouse.lLastY);
+}
+
+//------------------------------------------------------------------------------------------------
+// Remote Desktop, tablets and VM pointers report positions instead of motion. Report the
+// difference from the previous position.
+//
+// Under Remote Desktop the position is the client's own cursor, which leaves the client window
+// and stops reporting motion when it reaches the window's edge. A captured window can't clip that
+// cursor, only move it with SetCursorPos, and the move takes a round trip to the client. So the
+// cursor is recentered as soon as it leaves the middle half of the client area, leaving a quarter
+// of the window on each side to absorb fast motion while the warp is in flight.
+void CWin32Window::OnAbsoluteMotion(const RAWMOUSE &mouse)
+{
+    // Positions are normalized to 0..65535 across the primary monitor or the virtual desktop.
+    bool virtualDesktop = (mouse.usFlags & MOUSE_VIRTUAL_DESKTOP) != 0;
+    int left = virtualDesktop ? GetSystemMetrics(SM_XVIRTUALSCREEN) : 0;
+    int top = virtualDesktop ? GetSystemMetrics(SM_YVIRTUALSCREEN) : 0;
+    int width = GetSystemMetrics(virtualDesktop ? SM_CXVIRTUALSCREEN : SM_CXSCREEN);
+    int height = GetSystemMetrics(virtualDesktop ? SM_CYVIRTUALSCREEN : SM_CYSCREEN);
+    if (width <= 0 || height <= 0)
+        return;
+
+    int x = left + static_cast<int>(mouse.lLastX / 65535.0 * width);
+    int y = top + static_cast<int>(mouse.lLastY / 65535.0 * height);
+
+    RECT client = {};
+    GetClientRect(m_hWnd, &client);
+    MapWindowPoints(m_hWnd, nullptr, reinterpret_cast<POINT *>(&client), 2);
+    int quarterWidth = (client.right - client.left) / 4;
+    int quarterHeight = (client.bottom - client.top) / 4;
+
+    if (m_WarpPending)
+    {
+        // Positions sent before the client applied the warp are still arriving. Skip them until
+        // one lands near the warp target, or give up on the warp after a few.
+        bool arrived = std::abs(x - m_WarpTarget.x) <= quarterWidth / 2 &&
+            std::abs(y - m_WarpTarget.y) <= quarterHeight / 2;
+        if (!arrived && ++m_StaleSamples < c_MaxStaleSamples)
+            return;
+        m_WarpPending = false;
+        m_LastAbsoluteX = x;
+        m_LastAbsoluteY = y;
+        return;
+    }
+
+    if (!m_HasAbsolutePos)
+    {
+        m_LastAbsoluteX = x;
+        m_LastAbsoluteY = y;
+        m_HasAbsolutePos = true;
+        return;
+    }
+
+    int dx = x - m_LastAbsoluteX;
+    int dy = y - m_LastAbsoluteY;
+    m_LastAbsoluteX = x;
+    m_LastAbsoluteY = y;
+
+    // A pen lifted and set down elsewhere jumps far more than real motion does.
+    int maxMotion = height / 6;
+    if (!m_RemoteSession && (std::abs(dx) >= maxMotion || std::abs(dy) >= maxMotion))
+        return;
+
+    if (dx != 0 || dy != 0)
+        Events().OnMouseDelta(*this, dx, dy);
+
+    bool outsideMiddle = x < client.left + quarterWidth || x >= client.right - quarterWidth ||
+        y < client.top + quarterHeight || y >= client.bottom - quarterHeight;
+    if (m_RemoteSession && outsideMiddle)
+    {
+        m_WarpTarget = WarpToClientCenter();
+        m_WarpPending = true;
+        m_StaleSamples = 0;
+    }
+}
+
+//------------------------------------------------------------------------------------------------
+// Returns where the cursor was moved to, in screen coordinates.
+POINT CWin32Window::WarpToClientCenter()
+{
+    RECT rect = {};
+    GetClientRect(m_hWnd, &rect);
+    POINT center = { (rect.left + rect.right) / 2 + m_WarpJitter, (rect.top + rect.bottom) / 2 };
+    ClientToScreen(m_hWnd, &center);
+
+    // Remote Desktop drops a SetCursorPos whose target matches the previous one, so the target
+    // alternates by a pixel between warps and each warp moves through a neighboring pixel.
+    SetCursorPos(center.x, center.y);
+    SetCursorPos(center.x + 1, center.y);
+    SetCursorPos(center.x, center.y);
+    m_WarpJitter ^= 1;
+    return center;
+}
+
+//------------------------------------------------------------------------------------------------
+// Called when capture starts or ends and when focus changes, which are also the moments a Remote
+// Desktop session can have connected or disconnected.
+void CWin32Window::ResetAbsoluteBaseline()
+{
+    m_HasAbsolutePos = false;
+    m_WarpPending = false;
+    m_RemoteSession = GetSystemMetrics(SM_REMOTESESSION) != 0;
 }
 
 //------------------------------------------------------------------------------------------------
