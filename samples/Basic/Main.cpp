@@ -108,6 +108,8 @@ int main()
     {
         auto pDisplay = CDisplay::Create();
         std::printf("Backend: %s\n", BackendName(pDisplay->GetBackend()));
+        std::printf("C toggles mouse capture (captured motion prints as mouse deltas), F11 toggles fullscreen,\n"
+                    "Escape releases the mouse or quits.\n");
 
         WindowDesc desc;
         desc.title = "Casement Basic";
